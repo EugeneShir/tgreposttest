@@ -1,0 +1,231 @@
+name: Build modified Telegram 7.0.9
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Windows x64 Qt6
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    env:
+      TBUILD: ${{ github.workspace }}\TBuild
+      REPO_NAME: tdesktop
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - name: Prepare directories
+        run: |
+          if not exist "%TBUILD%\Libraries" mkdir "%TBUILD%\Libraries"
+          if not exist "%TBUILD%\ThirdParty" mkdir "%TBUILD%\ThirdParty"
+
+      - name: Checkout Telegram Desktop 7.0.9
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: v7.0.9
+          submodules: recursive
+          path: TBuild\tdesktop
+
+      - name: Use Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Apply exact channel forward count patch
+        shell: bash
+        run: |
+          cd "$TBUILD/$REPO_NAME"
+          cat > forward-count.patch <<'PATCH'
+          --- a/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+          +++ b/Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+          @@ -550,9 +550,14 @@
+           		_views.clear();
+           		return;
+           	}
+          +	auto text = Lang::FormatCountToShort(std::max(*_data.views, 1)).string;
+          +	if (_data.forwardsCount) {
+          +		// Channel posts: always show the exact forwards count next to views.
+          +		text += u"  ↗ "_q + QString::number(*_data.forwardsCount);
+          +	}
+           	_views.setText(
+           		st::msgDateTextStyle,
+          -		Lang::FormatCountToShort(std::max(*_data.views, 1)).string,
+          +		text,
+           		Ui::NameTextOptions());
+           }
+
+          @@ -697,7 +702,7 @@
+           		if (views->replies.count >= 0 && !views->commentsMegagroupId) {
+           			result.replies = views->replies.count;
+           		}
+          -		if (views->forwardsCount > 0) {
+          +		if (item->isPost() && views->forwardsCount > 0) {
+           			result.forwardsCount = views->forwardsCount;
+           		}
+           	}
+          PATCH
+
+          git apply --check forward-count.patch
+          git apply forward-count.patch
+          grep -n -A4 -B2 'exact forwards count' Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+
+      - name: Install ATL for MSVC 14.44
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe was not found."
+          }
+          if (-not (Test-Path $installer)) {
+            throw "Visual Studio Installer setup.exe was not found."
+          }
+
+          $installPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          if (-not $installPath) {
+            throw "Visual Studio installation was not found."
+          }
+
+          Write-Host "Visual Studio: $installPath"
+
+          $atl = Get-ChildItem `
+            -Path (Join-Path $installPath 'VC\Tools\MSVC\14.44.*\atlmfc\include\atlbase.h') `
+            -ErrorAction SilentlyContinue
+
+          if (-not $atl) {
+            Write-Host "ATL for MSVC 14.44 is missing; installing it..."
+            $arguments = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart"
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Visual Studio Installer failed with exit code $($process.ExitCode)."
+            }
+          } else {
+            Write-Host "ATL for MSVC 14.44 is already installed."
+          }
+
+          $atl = Get-ChildItem `
+            -Path (Join-Path $installPath 'VC\Tools\MSVC\14.44.*\atlmfc\include\atlbase.h') `
+            -ErrorAction SilentlyContinue
+
+          if (-not $atl) {
+            throw "atlbase.h is still missing after ATL installation."
+          }
+
+          Write-Host "ATL found:"
+          $atl | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Initialize MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          sdk: 10.0.26100.0
+          toolset: 14.44
+
+      - name: Show build environment
+        run: |
+          python --version
+          cl
+          cmake --version
+          echo Windows SDK: %WindowsSDKVersion%
+          echo VCToolsVersion: %VCToolsVersion%
+
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive C
+          Remove-Item -Recurse -Force 'C:\Program Files\Android' -ErrorAction SilentlyContinue
+          Remove-Item -Recurse -Force 'C:\Program Files\dotnet\sdk' -ErrorAction SilentlyContinue
+          Get-PSDrive C
+
+      - name: Cache ThirdParty
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: tdesktop-v7.0.9-win64-release-v3-atl-thirdparty-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
+
+      - name: Cache libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TBUILD }}\Libraries\win64
+          key: tdesktop-v7.0.9-win64-release-v3-atl-libraries-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
+
+      - name: Prepare Telegram dependencies
+        run: |
+          cd /d "%TBUILD%\tdesktop"
+          Telegram\build\prepare\win.bat silent qt6
+
+      - name: Verify required Release libraries
+        shell: pwsh
+        run: |
+          $libs = Join-Path $env:TBUILD 'Libraries\win64'
+          $required = @(
+            (Join-Path $libs 'Qt-6.11.1\lib\Qt6OpenGLWidgets.lib'),
+            (Join-Path $libs 'openssl3\out\libssl.lib'),
+            (Join-Path $libs 'libavif\Release\avif.lib')
+          )
+          $missing = @()
+          foreach ($file in $required) {
+            if (Test-Path $file) {
+              Write-Host "OK: $file"
+            } else {
+              Write-Host "MISSING: $file"
+              $missing += $file
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "Required Release libraries are missing. Dependency preparation did not complete correctly."
+          }
+
+      - name: Configure x64 Release build
+        run: |
+          cd /d "%TBUILD%\tdesktop\Telegram"
+          call configure.bat x64 qt6 ^
+            -D TDESKTOP_API_ID=611335 ^
+            -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D CMAKE_COMPILE_WARNING_AS_ERROR=OFF ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+
+      - name: Build Telegram.exe
+        run: |
+          cd /d "%TBUILD%\tdesktop"
+          cmake --build out --config Release --target Telegram --parallel 2
+
+      - name: Package portable client
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:TBUILD 'tdesktop\out\Release'
+          if (-not (Test-Path (Join-Path $out 'Telegram.exe'))) {
+            throw "Telegram.exe was not produced."
+          }
+
+          New-Item -ItemType Directory -Path artifact -Force | Out-Null
+          Copy-Item (Join-Path $out 'Telegram.exe') artifact\Telegram.exe
+
+          if (Test-Path (Join-Path $out 'Updater.exe')) {
+            Copy-Item (Join-Path $out 'Updater.exe') artifact\Updater.exe
+          }
+
+          New-Item -ItemType Directory -Path artifact\tdata -Force | Out-Null
+
+          @'
+          Modified Telegram Desktop 7.0.9 x64
+          Exact forward count is displayed only for channel posts.
+          Auto-update and crash reports are disabled for this custom build.
+          The empty tdata folder makes this a separate portable installation.
+          '@ | Set-Content artifact\README.txt -Encoding UTF8
+
+      - name: Upload ready client
+        uses: actions/upload-artifact@v4
+        with:
+          name: Telegram-7.0.9-forward-count-x64-portable
+          path: artifact
+          retention-days: 7
