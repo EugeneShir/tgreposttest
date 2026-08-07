@@ -58,7 +58,7 @@ jobs:
           +		text,
            		Ui::NameTextOptions());
            }
-           
+
           @@ -697,7 +702,7 @@
            		if (views->replies.count >= 0 && !views->commentsMegagroupId) {
            			result.replies = views->replies.count;
@@ -73,6 +73,53 @@ jobs:
           git apply --check forward-count.patch
           git apply forward-count.patch
           grep -n -A4 -B2 'exact forwards count' Telegram/SourceFiles/history/view/history_view_bottom_info.cpp
+
+      - name: Install ATL for MSVC 14.44
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe was not found."
+          }
+          if (-not (Test-Path $installer)) {
+            throw "Visual Studio Installer setup.exe was not found."
+          }
+
+          $installPath = (& $vswhere -latest -products * -property installationPath).Trim()
+          if (-not $installPath) {
+            throw "Visual Studio installation was not found."
+          }
+
+          Write-Host "Visual Studio: $installPath"
+
+          $atl = Get-ChildItem `
+            -Path (Join-Path $installPath 'VC\Tools\MSVC\14.44.*\atlmfc\include\atlbase.h') `
+            -ErrorAction SilentlyContinue
+
+          if (-not $atl) {
+            Write-Host "ATL for MSVC 14.44 is missing; installing it..."
+            $arguments = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart"
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+
+            if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Visual Studio Installer failed with exit code $($process.ExitCode)."
+            }
+          } else {
+            Write-Host "ATL for MSVC 14.44 is already installed."
+          }
+
+          $atl = Get-ChildItem `
+            -Path (Join-Path $installPath 'VC\Tools\MSVC\14.44.*\atlmfc\include\atlbase.h') `
+            -ErrorAction SilentlyContinue
+
+          if (-not $atl) {
+            throw "atlbase.h is still missing after ATL installation."
+          }
+
+          Write-Host "ATL found:"
+          $atl | ForEach-Object { Write-Host $_.FullName }
 
       - name: Initialize MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -101,13 +148,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.TBUILD }}\ThirdParty
-          key: tdesktop-v7.0.9-win64-release-v2-thirdparty-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
+          key: tdesktop-v7.0.9-win64-release-v3-atl-thirdparty-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
 
       - name: Cache libraries
         uses: actions/cache@v4
         with:
           path: ${{ env.TBUILD }}\Libraries\win64
-          key: tdesktop-v7.0.9-win64-release-v2-libraries-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
+          key: tdesktop-v7.0.9-win64-release-v3-atl-libraries-${{ hashFiles('TBuild/tdesktop/Telegram/build/prepare/prepare.py') }}
 
       - name: Prepare Telegram dependencies
         run: |
