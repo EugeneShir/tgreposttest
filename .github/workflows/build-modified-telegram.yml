@@ -194,6 +194,40 @@ jobs:
             -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
             -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
 
+      - name: Force single-process MSVC compilation
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:TBUILD 'tdesktop\out'
+          $telegramProject = Join-Path $out 'Telegram\Telegram.vcxproj'
+
+          if (-not (Test-Path $telegramProject)) {
+            throw "Telegram.vcxproj was not found."
+          }
+
+          Write-Host "Before override:"
+          Select-String -Path $telegramProject -Pattern 'MultiProcessorCompilation|ProcessorNumber' -ErrorAction SilentlyContinue
+
+          @'
+          <Project>
+            <ItemDefinitionGroup>
+              <ClCompile>
+                <MultiProcessorCompilation>false</MultiProcessorCompilation>
+                <ProcessorNumber>1</ProcessorNumber>
+              </ClCompile>
+            </ItemDefinitionGroup>
+          </Project>
+          '@ | Set-Content (Join-Path $out 'Directory.Build.targets') -Encoding UTF8
+
+          $content = Get-Content $telegramProject -Raw
+          $content = $content -replace '<MultiProcessorCompilation>true</MultiProcessorCompilation>', '<MultiProcessorCompilation>false</MultiProcessorCompilation>'
+          Set-Content $telegramProject $content -Encoding UTF8
+
+          Write-Host "Directory.Build.targets:"
+          Get-Content (Join-Path $out 'Directory.Build.targets')
+
+          Write-Host "After override:"
+          Select-String -Path $telegramProject -Pattern 'MultiProcessorCompilation|ProcessorNumber' -ErrorAction SilentlyContinue
+
       - name: Build Telegram.exe
         run: |
           cd /d "%TBUILD%\tdesktop"
